@@ -1,0 +1,10 @@
+# Same line endings for everyone: LF in the repository (shell scripts must run on Linux servers and in CI).
+* text=auto eol=lf
+*.ps1 text eol=crlf
+# Binary files: never changed by git.
+*.docx binary
+*.pdf binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary

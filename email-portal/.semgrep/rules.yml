@@ -1,0 +1,33 @@
+# Project rules: how SQL is allowed to be built in this codebase (see src/server/queries/sql.ts).
+rules:
+  - id: no-unsafe-raw-sql
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      $queryRawUnsafe / $executeRawUnsafe build SQL from plain strings and can be injected.
+      Use the tagged template (db.$queryRaw`...`) or Prisma.sql so every value is a parameter.
+    pattern-either:
+      - pattern: $DB.$queryRawUnsafe(...)
+      - pattern: $DB.$executeRawUnsafe(...)
+
+  - id: prisma-raw-only-in-sql-helpers
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      Prisma.raw inserts text into SQL without escaping. It is only allowed in src/server/queries/sql.ts,
+      where it receives column expressions from a fixed list (never request data).
+    pattern: Prisma.raw(...)
+    paths:
+      exclude:
+        - "**/src/server/queries/sql.ts"
+        - "**/src/generated/**"
+
+  - id: no-string-built-sql-in-tagged-template
+    languages: [typescript, javascript]
+    severity: ERROR
+    message: >-
+      A value inside db.$queryRaw`...` is sent as a parameter, but string concatenation inside it is not.
+      Build the value first or use Prisma.sql fragments.
+    pattern-either:
+      - pattern: $DB.$queryRaw($X + $Y)
+      - pattern: $DB.$executeRaw($X + $Y)

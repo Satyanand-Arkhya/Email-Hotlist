@@ -1,0 +1,23 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Dependencies and build output
+node_modules/
+.next/
+coverage/
+playwright-report/
+test-results/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+~$*.docx
+
+# Database backups (contain personal data) — keep off git
+backups/
+*.dump
+*.dump.sha256
+email-portal/dist/
+!.env.production.example

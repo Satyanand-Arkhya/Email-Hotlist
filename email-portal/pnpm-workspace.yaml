@@ -1,0 +1,21 @@
+# Only these packages may run install scripts (supply-chain safety). Everything else is blocked.
+allowBuilds:
+  "@prisma/engines": true
+  prisma: true
+  esbuild: true
+  sharp: false
+  unrs-resolver: false
+  cpu-features: false
+  ssh2: false
+  protobufjs: false
+  # Optional native speed-up for BullMQ's msgpackr; the pure-JS fallback is used instead.
+  msgpackr-extract: false
+
+# Security fixes for vulnerable transitive dependencies (keep until the parent packages update).
+minimumReleaseAgeExclude:
+  - "@shadcn/registry@0.2.2"
+  - shadcn@4.23.1
+
+overrides:
+  # GHSA-7589-6fvf-x4pw (High, ReDoS) in prisma > @prisma/config > effect
+  effect: ">=3.22.1 <4"

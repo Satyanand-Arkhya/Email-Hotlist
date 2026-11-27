@@ -1,0 +1,252 @@
+// Arkhya Tech Email Portal — database schema (PRD §8).
+// Rules that Prisma can't express (lower-case emails, partial unique indexes for soft-deleted rows,
+// append-only ActivityLog, least-privilege app role) are added as SQL in the migrations.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  ADMIN
+  USER
+}
+
+enum RecipientStatus {
+  PENDING
+  SENT
+  FAILED
+  BOUNCED
+}
+
+enum BounceReason {
+  BOUNCED
+  NOT_FOUND
+}
+
+enum ActivityAction {
+  LOGIN
+  LOGOUT
+  LOGIN_CODE_SENT
+  PASSWORD_RESET_SENT
+  PASSWORD_SET
+  LOGIN_SENT
+  LIST_CREATED
+  LIST_RENAMED
+  LIST_DELETED
+  ADDRESSES_ADDED
+  ADDRESS_REMOVED
+  EMAIL_SENT
+  FAILED_DELETED
+  AUTO_BOUNCED
+  USER_ADDED
+  USER_UPDATED
+  USER_STATUS
+}
+
+/// email is stored lower case (CHECK constraint); isActive = false blocks login and ends sessions.
+model User {
+  id           String   @id @default(uuid(7)) @db.Uuid
+  name         String   @db.VarChar(200)
+  email        String   @unique @db.VarChar(254)
+  passwordHash String   @db.VarChar(255)
+  role         Role     @default(USER)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @db.Timestamptz(3)
+
+  sessions            Session[]
+  loginCodes          LoginCode[]
+  passwordResetTokens PasswordResetToken[]
+  mailingLists        MailingList[]        @relation("ListOwner")
+  deletedLists        MailingList[]        @relation("ListDeletedBy")
+  deletedAddresses    MailingListEmail[]   @relation("AddressDeletedBy")
+  emails              Email[]
+  removedEmails       RemovedEmail[]
+  activityAsActor     ActivityLog[]        @relation("ActivityActor")
+  activityAsSubject   ActivityLog[]        @relation("ActivitySubject")
+}
+
+/// One row per signed-in browser. Only a SHA-256 hash of the cookie token is stored.
+model Session {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  userId     String   @db.Uuid
+  tokenHash  String   @unique @db.Char(64)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  lastSeenAt DateTime @default(now()) @db.Timestamptz(3)
+  expiresAt  DateTime @db.Timestamptz(3)
+  ipAddress  String?  @db.VarChar(45)
+  userAgent  String?  @db.VarChar(512)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// One row per sign-in code emailed. pendingTokenHash ties the code to the browser that passed step 1.
+model LoginCode {
+  id               String    @id @default(uuid(7)) @db.Uuid
+  userId           String    @db.Uuid
+  pendingTokenHash String    @unique @db.Char(64)
+  codeHash         String    @db.Char(64)
+  expiresAt        DateTime  @db.Timestamptz(3)
+  attempts         Int       @default(0)
+  usedAt           DateTime? @db.Timestamptz(3)
+  invalidatedAt    DateTime? @db.Timestamptz(3)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+/// One row per reset link emailed; valid for 30 minutes and one use.
+model PasswordResetToken {
+  id            String    @id @default(uuid(7)) @db.Uuid
+  userId        String    @db.Uuid
+  tokenHash     String    @unique @db.Char(64)
+  expiresAt     DateTime  @db.Timestamptz(3)
+  usedAt        DateTime? @db.Timestamptz(3)
+  invalidatedAt DateTime? @db.Timestamptz(3)
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+/// Soft delete: deletedAt set = hidden from the owner, still shown to the Admin.
+/// categoryName is unique per user (case-insensitive) among lists that aren't deleted (partial index in SQL).
+model MailingList {
+  id           String    @id @default(uuid(7)) @db.Uuid
+  userId       String    @db.Uuid
+  categoryName String    @db.VarChar(100)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @db.Timestamptz(3)
+  deletedAt    DateTime? @db.Timestamptz(3)
+  deletedById  String?   @db.Uuid
+
+  user          User               @relation("ListOwner", fields: [userId], references: [id], onDelete: Restrict)
+  deletedBy     User?              @relation("ListDeletedBy", fields: [deletedById], references: [id], onDelete: Restrict)
+  addresses     MailingListEmail[]
+  emails        EmailMailingList[]
+  removedEmails RemovedEmail[]
+
+  @@index([userId, deletedAt])
+}
+
+/// email stored lower case; unique per list among rows that aren't deleted (partial index in SQL).
+/// A bounce sets bouncedAt/bounceReason and the address stays in the list.
+model MailingListEmail {
+  id            String        @id @default(uuid(7)) @db.Uuid
+  mailingListId String        @db.Uuid
+  email         String        @db.VarChar(254)
+  name          String?       @db.VarChar(200)
+  bouncedAt     DateTime?     @db.Timestamptz(3)
+  bounceReason  BounceReason?
+  createdAt     DateTime      @default(now()) @db.Timestamptz(3)
+  deletedAt     DateTime?     @db.Timestamptz(3)
+  deletedById   String?       @db.Uuid
+
+  mailingList MailingList @relation(fields: [mailingListId], references: [id], onDelete: Restrict)
+  deletedBy   User?       @relation("AddressDeletedBy", fields: [deletedById], references: [id], onDelete: Restrict)
+
+  @@index([mailingListId, deletedAt])
+  @@index([email])
+}
+
+/// One row per posting. recipientCount is fixed when the posting is made.
+model Email {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  userId         String   @db.Uuid
+  subject        String   @db.VarChar(200)
+  body           String
+  bodyText       String
+  sendToAll      Boolean  @default(false)
+  recipientCount Int
+  createdAt      DateTime @default(now()) @db.Timestamptz(3)
+
+  user          User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  mailingLists  EmailMailingList[]
+  recipients    EmailRecipient[]
+  removedEmails RemovedEmail[]
+
+  @@index([userId, createdAt])
+}
+
+model EmailMailingList {
+  emailId       String @db.Uuid
+  mailingListId String @db.Uuid
+
+  email       Email       @relation(fields: [emailId], references: [id], onDelete: Restrict)
+  mailingList MailingList @relation(fields: [mailingListId], references: [id], onDelete: Restrict)
+
+  @@id([emailId, mailingListId])
+  @@index([mailingListId])
+}
+
+/// One row per person. FAILED rows the owner deletes are erased (hard delete, PRD §5.3).
+model EmailRecipient {
+  id                String          @id @default(uuid(7)) @db.Uuid
+  emailId           String          @db.Uuid
+  toAddress         String          @db.VarChar(254)
+  status            RecipientStatus @default(PENDING)
+  sentAt            DateTime?       @db.Timestamptz(3)
+  error             String?         @db.VarChar(1000)
+  providerMessageId String?         @unique @db.VarChar(255)
+  /// Send attempts so far (temporary failures are retried with back-off).
+  attempts          Int             @default(0)
+  /// Set by the worker that is sending this recipient, so two workers never send the same email.
+  claimedAt         DateTime?       @db.Timestamptz(3)
+  createdAt         DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime        @updatedAt @db.Timestamptz(3)
+
+  email Email @relation(fields: [emailId], references: [id], onDelete: Restrict)
+
+  @@unique([emailId, toAddress])
+  @@index([emailId, status])
+  @@index([status])
+}
+
+/// One row per bounce (shown on Status › Bounced). The address itself stays in its list.
+model RemovedEmail {
+  id            String       @id @default(uuid(7)) @db.Uuid
+  userId        String       @db.Uuid
+  mailingListId String       @db.Uuid
+  email         String       @db.VarChar(254)
+  reason        BounceReason
+  emailId       String       @db.Uuid
+  removedAt     DateTime     @default(now()) @db.Timestamptz(3)
+
+  user        User        @relation(fields: [userId], references: [id], onDelete: Restrict)
+  mailingList MailingList @relation(fields: [mailingListId], references: [id], onDelete: Restrict)
+  posting     Email       @relation(fields: [emailId], references: [id], onDelete: Restrict)
+
+  @@index([userId, removedAt])
+  @@index([mailingListId])
+  @@index([emailId])
+}
+
+/// Append-only: a trigger blocks UPDATE/DELETE/TRUNCATE and the app role has no such rights (SQL in migration).
+/// actorId empty = the system.
+model ActivityLog {
+  id            String         @id @default(uuid(7)) @db.Uuid
+  actorId       String?        @db.Uuid
+  subjectUserId String?        @db.Uuid
+  action        ActivityAction
+  details       String         @db.VarChar(2000)
+  entityType    String?        @db.VarChar(40)
+  entityId      String?        @db.Uuid
+  createdAt     DateTime       @default(now()) @db.Timestamptz(3)
+
+  actor   User? @relation("ActivityActor", fields: [actorId], references: [id], onDelete: Restrict)
+  subject User? @relation("ActivitySubject", fields: [subjectUserId], references: [id], onDelete: Restrict)
+
+  @@index([subjectUserId, createdAt])
+  @@index([actorId, createdAt])
+}

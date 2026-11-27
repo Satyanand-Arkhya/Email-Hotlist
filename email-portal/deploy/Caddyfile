@@ -1,0 +1,42 @@
+# Reverse proxy with automatic HTTPS (Let's Encrypt) — Project Plan 10.6.
+# The app sets all security headers itself (CSP with nonce, HSTS, frame, referrer…); Caddy adds TLS,
+# compression and request-size limits, and hides its own name.
+{
+	email {$ACME_EMAIL}
+	# The container's files are read-only; Caddy must not try to add its local CA to the system trust store.
+	skip_install_trust
+	# Clients that send no server name (some scanners / old clients) still get the portal's certificate.
+	default_sni {$DOMAIN}
+	servers {
+		# Slow-client protection.
+		timeouts {
+			read_header 10s
+			read_body 60s
+			write 120s
+			idle 2m
+		}
+	}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Address uploads may be up to UPLOAD_MAX_MB (20 MB); the app checks its own, smaller limits per route.
+	request_body {
+		max_size 25MB
+	}
+
+	header {
+		-Server
+		-Via
+	}
+
+	reverse_proxy app:3000 {
+		# Replaces any X-Forwarded-For sent by the client with the real address (TRUSTED_PROXY_HOPS=1).
+		header_up X-Forwarded-For {remote_host}
+		health_uri /api/health
+		health_interval 15s
+	}
+}
+
+# Plain http only redirects to https (Caddy does this automatically for {$DOMAIN}).

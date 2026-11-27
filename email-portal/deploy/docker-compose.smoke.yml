@@ -1,0 +1,22 @@
+# Local smoke check of the production stack (ops/prod-smoke.sh): adds a test mailbox so no real email leaves.
+# It behaves like Microsoft 365 (smtp.office365.com:587): STARTTLS required, then sign-in with user + password.
+# Its certificate comes from a throw-away authority made by the smoke script; only here do the app and worker
+# trust it (NODE_EXTRA_CA_CERTS). Production's TLS rules stay on.
+services:
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    networks: [egress, web]
+    ports: ["127.0.0.1:${SMOKE_MAILPIT_UI_PORT:-58125}:8025"]
+    environment:
+      MP_SMTP_TLS_CERT: /certs/mailpit.pem
+      MP_SMTP_TLS_KEY: /certs/mailpit-key.pem
+      MP_SMTP_REQUIRE_STARTTLS: "true"
+      MP_SMTP_BIND_ADDR: "0.0.0.0:587"
+      MP_SMTP_AUTH: "${SMTP_USER:?}:${SMTP_PASSWORD:?}"
+    volumes: ["${SMOKE_CERT_DIR:?}:/certs:ro"]
+  app:
+    environment: { NODE_EXTRA_CA_CERTS: /certs/ca.pem }
+    volumes: ["${SMOKE_CERT_DIR:?}:/certs:ro"]
+  worker:
+    environment: { NODE_EXTRA_CA_CERTS: /certs/ca.pem }
+    volumes: ["${SMOKE_CERT_DIR:?}:/certs:ro"]

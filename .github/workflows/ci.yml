@@ -1,0 +1,163 @@
+# Every push and pull request must pass all of these before merging (Project Plan §1).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: email-portal
+
+env:
+  NODE_VERSION: "24"
+
+jobs:
+  checks:
+    name: Type check, lint, format, unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: email-portal/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: email-portal/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm test:unit
+
+  integration:
+    name: Integration tests (PostgreSQL, Redis, Mailpit in Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: email-portal/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: email-portal/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:int
+      # Load check (Project Plan 10.3): 50,000-address list, posting to 10,000 people; pages must answer < 1 s.
+      - run: pnpm test:load
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: load-timings
+          path: email-portal/test-results/load-timings.txt
+          retention-days: 30
+
+  e2e:
+    name: End-to-end tests (Playwright)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: email-portal/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: email-portal/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Create throw-away .env and start services
+        run: |
+          gen() { node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"; }
+          PG=$(gen); RD=$(gen); APPDB=$(gen)
+          sed -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$PG|" -e "s|<POSTGRES_PASSWORD>|$PG|" \
+              -e "s|^APP_DB_PASSWORD=.*|APP_DB_PASSWORD=$APPDB|" -e "s|<APP_DB_PASSWORD>|$APPDB|" \
+              -e "s|^REDIS_PASSWORD=.*|REDIS_PASSWORD=$RD|" -e "s|<REDIS_PASSWORD>|$RD|" \
+              -e "s|^CODE_HMAC_KEY=.*|CODE_HMAC_KEY=$(gen)|" \
+              -e "s|^WEBHOOK_SECRET=.*|WEBHOOK_SECRET=$(gen)|" \
+              -e "s|^ADMIN_INITIAL_PASSWORD=.*|ADMIN_INITIAL_PASSWORD=$(gen)|" .env.example > .env
+          docker compose up -d --wait
+      # Playwright creates its own empty "_e2e" database and Redis db 1 before starting (scripts/e2e-prepare.ts).
+      - run: pnpm test:e2e
+        env:
+          CI: "true"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: email-portal/playwright-report
+          retention-days: 7
+
+  operations:
+    name: Backup/restore, production stack smoke check, OWASP ZAP
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: email-portal/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: email-portal/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Development database with data, then backup → restore → compare (Project Plan 10.4)
+        run: |
+          gen() { node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"; }
+          PG=$(gen); RD=$(gen); APPDB=$(gen)
+          sed -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$PG|" -e "s|<POSTGRES_PASSWORD>|$PG|"               -e "s|^APP_DB_PASSWORD=.*|APP_DB_PASSWORD=$APPDB|" -e "s|<APP_DB_PASSWORD>|$APPDB|"               -e "s|^REDIS_PASSWORD=.*|REDIS_PASSWORD=$RD|" -e "s|<REDIS_PASSWORD>|$RD|"               -e "s|^CODE_HMAC_KEY=.*|CODE_HMAC_KEY=$(gen)|"               -e "s|^WEBHOOK_SECRET=.*|WEBHOOK_SECRET=$(gen)|"               -e "s|^ADMIN_INITIAL_PASSWORD=.*|ADMIN_INITIAL_PASSWORD=$(gen)|" .env.example > .env
+          docker compose up -d --wait
+          pnpm db:setup
+          bash ops/backup-restore-check.sh
+      - name: Production images + stack smoke check + ZAP baseline (Project Plan 10.6, 10.2)
+        run: ZAP=1 bash ops/prod-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-reports
+          path: |
+            email-portal/test-results/*.html
+            email-portal/test-results/*.json
+          retention-days: 30
+
+  security:
+    name: Security scans (dependencies, code, secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: email-portal/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Dependency audit (fails on High / Critical)
+        run: pnpm audit --audit-level high
+      - name: Semgrep (OWASP Top 10, TypeScript, secrets rules)
+        working-directory: .
+        run: >
+          docker run --rm -v "${{ github.workspace }}:/src" semgrep/semgrep:1.186.0
+          semgrep scan --error --metrics=off --disable-version-check
+          --config /src/email-portal/.semgrep/rules.yml
+          --config p/owasp-top-ten --config p/typescript --config p/nextjs --config p/react --config p/secrets
+          --config p/dockerfile --config p/docker-compose
+          --exclude node_modules --exclude .next --exclude dist /src/email-portal
+      - name: gitleaks (no secrets in the repository history)
+        working-directory: .
+        run: docker run --rm -v "${{ github.workspace }}:/repo" zricethezav/gitleaks:v8.30.1 detect --source /repo --redact --no-banner
